@@ -394,8 +394,21 @@ class PyKeePass:
 
         xp = ''
 
+        # when searching within a history entry, history entries must be
+        # included even when the caller did not ask for history globally.
+        # A global search (no tree) still respects the `history` flag, so
+        # current-only listings never leak history entries.
+        if not history and tree is not None:
+            tree_element = getattr(tree, '_element', tree)
+            if tree_element.xpath('boolean(ancestor-or-self::History)'):
+                history = True
+
         if not history:
-            prefix += '[not(ancestor::History)]'
+            # `ancestor-or-self` makes the predicate correct for every target
+            # type.  A plain `not(ancestor::History)` fails for attachments,
+            # whose History node is an ancestor of their parent Entry rather
+            # than of the Binary element itself.
+            prefix += '[not(ancestor-or-self::History)]'
 
         if path is not None:
 
@@ -855,7 +868,9 @@ class PyKeePass:
         """Remove a binary from database and deletes attachments that reference it
 
         Since attachments reference binaries by their positional index,
-        attachments that reference binaries with ID > `id` will automatically be decremented
+        attachments that reference binaries with ID > `id` will automatically be decremented.
+        References in both current entries and entry history are handled, so
+        history attachments never dangle after a binary is removed.
 
         Args:
             id (`int`): ID of binary to remove
@@ -874,17 +889,37 @@ class PyKeePass:
         except IndexError:
             raise BinaryError('No such binary with id {}'.format(id))
 
-        # remove all entry references to this attachment
-        for reference in self.find_attachments(id=id):
+        # remove all entry references to this attachment, including
+        # references stored in entry history
+        for reference in self.find_attachments(id=id, history=True):
             reference.delete()
 
-        # decrement references greater than this id
+        # decrement references greater than this id, again including history
         binaries_gt = self._xpath(
             '//Binary/Value[@Ref > "{}"]/..'.format(id),
             cast=True
         )
         for reference in binaries_gt:
             reference.id = reference.id - 1
+
+    # ---------- Merging ----------
+
+    def merge(self, base, remote):
+        """Three-way merge this database (local) with `remote` against `base`.
+
+        See `pykeepass.merge.merge_databases` for full semantics.  Neither
+        this database nor the two arguments are modified.
+
+        Args:
+            base (`PyKeePass`): common ancestor database
+            remote (`PyKeePass`): the other diverged database
+
+        Returns:
+            (`PyKeePass`, `list` of `MergeConflict`): the merged database and
+            the list of conflicts
+        """
+        from .merge import merge_databases
+        return merge_databases(base, self, remote)
 
     # ---------- Misc ----------
 

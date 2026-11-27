@@ -14,6 +14,9 @@ class HeaderChecksumError(Exception):
 class BinaryError(Exception):
     pass
 
+class MergeError(Exception):
+    pass
+
 # ----- Entry exceptions -----
 
 # ----- Group exceptions -----

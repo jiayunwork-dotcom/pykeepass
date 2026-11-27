@@ -1,3 +1,10 @@
+Unreleased
+----------
+- added three-way KDBX4 database merging via `merge_databases` / `PyKeePass.merge`, returning a new database and a list of `MergeConflict` reports without modifying the inputs
+- merge compares attachment binaries by actual bytes (not binary ID), remaps current and history attachment references into a fresh binary pool, and unions/deduplicates entry history
+- fixed `Entry.attachments` and attachment searches so attachments inside entry history are reachable
+- fixed `PyKeePass.delete_binary` to also remove and decrement references held in entry history
+
 4.2.0 - 2026-08-09
 ------------------
 - fixed #219 - seeds not regenerated on save

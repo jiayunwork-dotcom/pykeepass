@@ -9,8 +9,9 @@ from pathlib import Path
 
 from pykeepass import PyKeePass, icons
 from pykeepass.entry import Entry
-from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError
+from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError, MergeError
 from pykeepass.group import Group
+from pykeepass.merge import MergeConflict, merge_databases
 
 """
 Missing Tests:
@@ -902,6 +903,73 @@ class AttachmentTests3(KDBX3Tests):
         self.assertEqual(a.id, binary_id)
         self.assertEqual(a.filename, 'test.txt')
 
+    def test_history_attachment_visibility(self):
+        # attachments inside history entries must be reachable through
+        # Entry.attachments, history searches and Attachment.binary
+        e = self.kp_tmp.entries[0]
+        binary_id = self.kp_tmp.add_binary(b'history bytes')
+        attachment = e.add_attachment(binary_id, 'in_history.txt')
+        e.save_history()
+        # remove from the current entry so only history still references it
+        e.delete_attachment(attachment)
+
+        history_entry = e.history[-1]
+        self.assertEqual(
+            [a.filename for a in history_entry.attachments],
+            ['in_history.txt']
+        )
+        self.assertEqual(history_entry.attachments[0].binary, b'history bytes')
+        # global current-only search must still exclude history
+        self.assertEqual(
+            self.kp_tmp.find_attachments(filename='in_history.txt'),
+            []
+        )
+        # while an explicit history search includes it
+        self.assertEqual(
+            len(self.kp_tmp.find_attachments(
+                history=True, filename='in_history.txt')),
+            1
+        )
+
+    def test_delete_binary_clears_history_references(self):
+        # deleting a binary must remove references from both current entries
+        # and history, while leaving references to other binaries intact
+        e = self.kp_tmp.entries[0]
+        doomed_id = self.kp_tmp.add_binary(b'doomed bytes')
+        kept_id = self.kp_tmp.add_binary(b'kept bytes')
+
+        e.add_attachment(doomed_id, 'doomed.txt')
+        e.save_history()
+        e.add_attachment(kept_id, 'kept.txt')
+
+        pool_size = len(self.kp_tmp.binaries)
+        self.kp_tmp.delete_binary(doomed_id)
+
+        self.assertEqual(
+            [a.filename for a in e.attachments], ['kept.txt']
+        )
+        for history_entry in e.history:
+            self.assertNotIn(
+                'doomed.txt',
+                [a.filename for a in history_entry.attachments]
+            )
+        # the surviving reference still yields the original bytes
+        self.assertEqual(e.attachments[0].binary, b'kept bytes')
+
+        self.kp_tmp.save()
+        self.kp_tmp.reload()
+        e = self.kp_tmp.entries[0]
+        self.assertEqual(len(self.kp_tmp.binaries), pool_size - 1)
+        self.assertEqual(
+            [a.filename for a in e.attachments], ['kept.txt']
+        )
+        self.assertEqual(e.attachments[0].binary, b'kept bytes')
+        for history_entry in e.history:
+            self.assertNotIn(
+                'doomed.txt',
+                [a.filename for a in history_entry.attachments]
+            )
+
 
 class PyKeePassTests3(KDBX3Tests):
     def test_consecutives_saves_with_stream(self):
@@ -1093,6 +1161,553 @@ class BugRegressionTests3(KDBX3Tests):
 
         e._set_string_field('XYZ', '1', protected=False)
         self.assertEqual(e._is_property_protected('XYZ'), False)
+
+class MergeTests(KDBX4Tests):
+    """Three-way merge tests, built on the KDBX4 fixture."""
+
+    def setUp(self):
+        super().setUp()
+        self._fork_entry_uuid = self.kp.find_entries(
+            title='root_entry', first=True
+        ).uuid
+
+    def _fork(self):
+        """An independent in-memory copy of the KDBX4 fixture."""
+        stream = BytesIO()
+        kp = PyKeePass(
+            base_dir / self.database,
+            password=self.password,
+            keyfile=base_dir / self.keyfile
+        )
+        kp.save(stream)
+        stream.seek(0)
+        return PyKeePass(
+            stream,
+            password=self.password,
+            keyfile=base_dir / self.keyfile
+        )
+
+    def _three_forks(self):
+        return self._fork(), self._fork(), self._fork()
+
+    def _reopen(self, kp):
+        stream = BytesIO()
+        kp.save(stream)
+        stream.seek(0)
+        return PyKeePass(
+            stream,
+            password=self.password,
+            keyfile=base_dir / self.keyfile
+        )
+
+    def _entry(self, kp, title='root_entry'):
+        return kp.find_entries(title=title, first=True)
+
+    def _entry_by_uuid(self, kp):
+        return kp.find_entries(uuid=self._fork_entry_uuid, first=True)
+
+    # ---------- requirement 1: interface & immutability ----------
+
+    def test_merge_returns_new_database_and_conflicts(self):
+        base, local, remote = self._three_forks()
+        merged, conflicts = merge_databases(base, local, remote)
+        self.assertIsInstance(merged, PyKeePass)
+        self.assertEqual(merged.version, (4, 0))
+        self.assertIsInstance(conflicts, list)
+        # a no-change merge has no conflicts
+        self.assertEqual(conflicts, [])
+        # identical content, but an independent object tree and binary pool
+        self.assertIsNot(merged.kdbx, local.kdbx)
+        self.assertIsNot(merged.tree, local.tree)
+        self.assertIsNot(
+            merged.kdbx.body.payload.inner_header,
+            local.kdbx.body.payload.inner_header
+        )
+        self.assertEqual(len(merged.entries), len(base.entries))
+
+    def test_inputs_are_not_modified(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        self._entry_by_uuid(local).title = 'local change'
+        self._entry_by_uuid(remote).username = 'remote change'
+        remote.add_binary(b'new remote bytes')
+
+        base_xml = base.xml()
+        local_xml = local.xml()
+        remote_xml = remote.xml()
+        merge_databases(base, local, remote)
+        self.assertEqual(base.xml(), base_xml)
+        self.assertEqual(local.xml(), local_xml)
+        self.assertEqual(remote.xml(), remote_xml)
+        # the databases still read exactly as before
+        self.assertEqual(
+            base.find_entries(uuid=entry_uuid, first=True).title,
+            'root_entry'
+        )
+
+    def test_merge_method_on_pykeepass(self):
+        base, local, remote = self._three_forks()
+        merged, conflicts = local.merge(base, remote)
+        self.assertIsInstance(merged, PyKeePass)
+        self.assertEqual(conflicts, [])
+
+    def test_kdbx3_is_rejected(self):
+        kp3 = PyKeePass(
+            base_dir / 'test3.kdbx',
+            password='password',
+            keyfile=base_dir / 'test3.key'
+        )
+        local, remote = self._fork(), self._fork()
+        with self.assertRaises(MergeError):
+            merge_databases(kp3, local, remote)
+
+    def test_entry_uuid_sets_must_match(self):
+        base, local, remote = self._three_forks()
+        local.add_entry(local.root_group, 'extra_entry', 'u', 'p')
+        with self.assertRaises(MergeError):
+            merge_databases(base, local, remote)
+
+    def test_duplicate_attachment_names_rejected(self):
+        base, local, remote = self._three_forks()
+        binary_id = local.add_binary(b'x')
+        entry = local.entries[0]
+        entry.add_attachment(binary_id, 'dup.txt')
+        entry.add_attachment(binary_id, 'dup.txt')
+        with self.assertRaises(MergeError):
+            merge_databases(base, local, remote)
+
+    # ---------- requirement 2: string fields ----------
+
+    def test_string_field_merge(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+
+        # local-only change is taken
+        self._entry_by_uuid(local).title = 'local title'
+        # remote-only change (a protected field) is taken
+        self._entry_by_uuid(remote).password = 'remote password'
+        # identical edits on both sides collapse to one value
+        self._entry_by_uuid(local).notes = 'same notes'
+        self._entry_by_uuid(remote).notes = 'same notes'
+
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        self.assertEqual(entry.title, 'local title')
+        self.assertEqual(entry.password, 'remote password')
+        self.assertTrue(entry._is_property_protected('Password'))
+        self.assertEqual(entry.notes, 'same notes')
+        self.assertEqual(conflicts, [])
+
+    def test_string_field_conflict_keeps_local_and_reports(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        self._entry_by_uuid(local).url = 'http://local.example'
+        self._entry_by_uuid(remote).url = 'http://remote.example'
+
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        # local value wins
+        self.assertEqual(entry.url, 'http://local.example')
+        self.assertEqual(len(conflicts), 1)
+        conflict = conflicts[0]
+        self.assertIsInstance(conflict, MergeConflict)
+        self.assertEqual(conflict.entry_uuid, entry_uuid)
+        self.assertEqual(conflict.kind, 'string')
+        self.assertEqual(conflict.name, 'URL')
+        self.assertEqual(conflict.local[0], 'http://local.example')
+        self.assertEqual(conflict.remote[0], 'http://remote.example')
+
+    def test_string_field_deletion_is_a_change(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+
+        # remote-only deletion
+        remote_entry = self._entry_by_uuid(remote)
+        remote_entry.delete_custom_property('foobar_attribute')
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        self.assertNotIn('foobar_attribute', entry._get_string_field_keys())
+        self.assertEqual(conflicts, [])
+
+        # local deletion vs remote edit -> conflict, local deletion kept
+        base2, local2, remote2 = self._three_forks()
+        local_entry = local2.find_entries(uuid=entry_uuid, first=True)
+        remote_entry = remote2.find_entries(uuid=entry_uuid, first=True)
+        prop = local_entry._xpath(
+            'String/Key[text()="UserName"]/..', first=True
+        )
+        local_entry._element.remove(prop)
+        remote_entry.username = 'remote username'
+
+        merged2, conflicts2 = merge_databases(base2, local2, remote2)
+        entry2 = merged2.find_entries(uuid=entry_uuid, first=True)
+        self.assertIsNone(entry2.username)
+        self.assertTrue(
+            any(c.kind == 'string' and c.name == 'UserName' for c in conflicts2)
+        )
+
+    def test_protection_flag_takes_part_in_comparison(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        self._entry_by_uuid(local).set_custom_property('p', 'value', protect=True)
+        self._entry_by_uuid(remote).set_custom_property('p', 'value', protect=False)
+
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        # same text, different protection flag -> conflict, local kept
+        self.assertTrue(entry.is_custom_property_protected('p'))
+        self.assertEqual(
+            [c.name for c in conflicts if c.kind == 'string'], ['p']
+        )
+
+    # ---------- requirement 3: group membership ----------
+
+    def test_move_and_field_edit_combine(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        group = base.find_groups(name='foobar_group', first=True).uuid
+
+        local.move_entry(
+            local.find_entries(uuid=entry_uuid, first=True),
+            local.find_groups(uuid=group, first=True)
+        )
+        remote.find_entries(uuid=entry_uuid, first=True).notes = 'remote note'
+
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        self.assertEqual(entry.group.uuid, group)
+        self.assertEqual(entry.notes, 'remote note')
+        self.assertEqual(conflicts, [])
+
+    def test_conflicting_moves_stay_local(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        group1 = base.find_groups(name='foobar_group', first=True).uuid
+        group2 = base.find_groups(name='foobar_group2', first=True).uuid
+
+        local.move_entry(
+            local.find_entries(uuid=entry_uuid, first=True),
+            local.find_groups(uuid=group1, first=True)
+        )
+        remote.move_entry(
+            remote.find_entries(uuid=entry_uuid, first=True),
+            remote.find_groups(uuid=group2, first=True)
+        )
+        merged, conflicts = merge_databases(base, local, remote)
+        entry = merged.find_entries(uuid=entry_uuid, first=True)
+        self.assertEqual(entry.group.uuid, group1)
+        self.assertTrue(any(c.kind == 'group' for c in conflicts))
+        conflict = next(c for c in conflicts if c.kind == 'group')
+        self.assertEqual(conflict.local, group1)
+        self.assertEqual(conflict.remote, group2)
+
+    def test_same_named_entries_are_not_merged_by_path(self):
+        base, local, remote = self._three_forks()
+        uuids = {
+            e.uuid for e in base.find_entries(title='foobar_entry')
+        }
+        self.assertGreater(len(uuids), 1)
+        merged, _ = merge_databases(base, local, remote)
+        self.assertEqual(
+            {e.uuid for e in merged.find_entries(title='foobar_entry')},
+            uuids
+        )
+
+    # ---------- requirement 5: dislocated binary IDs ----------
+
+    def test_attachment_merge_with_dislocated_ids(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        shared = b'shared bytes content'
+        local_only = b'local only bytes'
+        remote_only = b'remote only bytes'
+
+        local_shared = local.add_binary(shared)
+        remote_shared = remote.add_binary(shared)
+        local_only_id = local.add_binary(local_only)
+        remote_only_id = remote.add_binary(remote_only)
+        local_entry = local.find_entries(uuid=entry_uuid, first=True)
+        remote_entry = remote.find_entries(uuid=entry_uuid, first=True)
+
+        # same bytes, same name, deliberately different pool IDs
+        local_entry.add_attachment(local_shared, 'shared.txt')
+        remote_entry.add_attachment(remote_shared, 'shared.txt')
+        # each side contributes its own attachment
+        local_entry.add_attachment(local_only_id, 'local.txt')
+        remote_entry.add_attachment(remote_only_id, 'remote.txt')
+
+        merged, conflicts = merge_databases(base, local, remote)
+        attachments = {
+            a.filename: a
+            for a in merged.find_entries(uuid=entry_uuid, first=True).attachments
+        }
+        self.assertEqual(attachments['shared.txt'].binary, shared)
+        self.assertEqual(attachments['local.txt'].binary, local_only)
+        self.assertEqual(attachments['remote.txt'].binary, remote_only)
+        # identical bytes occupy a single pool slot despite different source IDs
+        self.assertEqual(merged.binaries.count(shared), 1)
+        self.assertEqual(conflicts, [])
+
+        # round trip
+        reopened = self._reopen(merged)
+        attachments = {
+            a.filename: a
+            for a in reopened.find_entries(uuid=entry_uuid, first=True).attachments
+        }
+        self.assertEqual(attachments['shared.txt'].binary, shared)
+        self.assertEqual(attachments['local.txt'].binary, local_only)
+        self.assertEqual(attachments['remote.txt'].binary, remote_only)
+
+    def test_attachment_protection_flag_is_preserved(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._fork_entry_uuid
+        # an explicitly unprotected binary contributed from the remote side
+        remote_ref = remote.add_binary(b'unprotected bytes', protected=False)
+        remote.find_entries(uuid=entry_uuid, first=True).add_attachment(
+            remote_ref, 'plain.bin'
+        )
+
+        merged, _ = merge_databases(base, local, remote)
+        # the merged pool entry keeps the source's unprotected flag byte
+        attachment = next(
+            a for a in merged.find_entries(uuid=entry_uuid, first=True).attachments
+            if a.filename == 'plain.bin'
+        )
+        raw = merged.payload.inner_header.binary[attachment.id]
+        self.assertEqual(raw.data[0], 0)
+        self.assertEqual(attachment.binary, b'unprotected bytes')
+
+        reopened = self._reopen(merged)
+        attachment = next(
+            a for a in reopened.find_entries(uuid=entry_uuid, first=True).attachments
+            if a.filename == 'plain.bin'
+        )
+        self.assertEqual(
+            reopened.payload.inner_header.binary[attachment.id].data[0], 0
+        )
+
+    def test_attachment_remap_with_extra_local_pool_slot(self):
+        # regression: a throwaway binary on one side dislocates every pool ID,
+        # so an identical attachment carries different numeric refs.  The
+        # merged references must always resolve to the original bytes.
+        base, local, remote = self._three_forks()
+        entry_uuid = self._fork_entry_uuid
+        shared = b'shared after dislocation'
+        local.add_binary(b'consume a local slot')
+        local_id = local.add_binary(shared)
+        remote_id = remote.add_binary(shared)
+        self.assertNotEqual(local_id, remote_id)
+        local.find_entries(uuid=entry_uuid, first=True).add_attachment(
+            local_id, 'dislocated.txt'
+        )
+        remote.find_entries(uuid=entry_uuid, first=True).add_attachment(
+            remote_id, 'dislocated.txt'
+        )
+
+        merged, conflicts = merge_databases(base, local, remote)
+        attachment = next(
+            a for a in merged.find_entries(uuid=entry_uuid, first=True).attachments
+            if a.filename == 'dislocated.txt'
+        )
+        self.assertEqual(attachment.binary, shared)
+        self.assertEqual(conflicts, [])
+
+        reopened = self._reopen(merged)
+        attachment = next(
+            a for a in reopened.find_entries(uuid=entry_uuid, first=True).attachments
+            if a.filename == 'dislocated.txt'
+        )
+        self.assertEqual(attachment.binary, shared)
+
+    def test_attachment_conflict_compares_bytes_and_keeps_local(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        local_bytes = b'LOCAL conflict payload'
+        remote_bytes = b'REMOTE conflict payload'
+        local_id = local.add_binary(local_bytes)
+        remote_id = remote.add_binary(remote_bytes)
+        local.find_entries(uuid=entry_uuid, first=True).add_attachment(
+            local_id, 'conflict.bin'
+        )
+        remote.find_entries(uuid=entry_uuid, first=True).add_attachment(
+            remote_id, 'conflict.bin'
+        )
+
+        merged, conflicts = merge_databases(base, local, remote)
+        attachment = next(
+            a for a in merged.find_entries(uuid=entry_uuid, first=True).attachments
+            if a.filename == 'conflict.bin'
+        )
+        self.assertEqual(attachment.binary, local_bytes)
+        conflict = next(
+            c for c in conflicts if c.kind == 'attachment'
+        )
+        self.assertEqual(conflict.name, 'conflict.bin')
+        self.assertEqual(conflict.local, local_bytes)
+        self.assertEqual(conflict.remote, remote_bytes)
+
+    def test_attachment_deletion_is_a_change(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        # the fixture entry 'foobar_entry' already carries foo.txt
+        target = base.find_entries(title='foobar_entry', first=True).uuid
+        self.assertTrue(
+            base.find_entries(uuid=target, first=True).attachments
+        )
+        remote.find_entries(uuid=target, first=True).delete_attachment(
+            remote.find_attachments(
+                filename='foo.txt', element=remote.find_entries(
+                    uuid=target, first=True), first=True
+            )
+        )
+        merged, conflicts = merge_databases(base, local, remote)
+        names = [
+            a.filename
+            for a in merged.find_entries(uuid=target, first=True).attachments
+        ]
+        self.assertNotIn('foo.txt', names)
+        self.assertEqual(conflicts, [])
+
+    # ---------- requirement 4: history ----------
+
+    def test_history_is_unioned_and_deduplicated(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+
+        # all three forks record the same base version
+        self._entry_by_uuid(base).save_history()
+        self._entry_by_uuid(local).save_history()
+        self._entry_by_uuid(remote).save_history()
+
+        # then each side records its own version
+        local_entry = local.find_entries(uuid=entry_uuid, first=True)
+        local_entry.title = 'local variant'
+        local_entry.save_history()
+        remote_entry = remote.find_entries(uuid=entry_uuid, first=True)
+        remote_entry.title = 'remote variant'
+        remote_entry.save_history()
+
+        merged, _ = merge_databases(base, local, remote)
+        history = merged.find_entries(uuid=entry_uuid, first=True).history
+        titles = [h.title for h in history]
+        self.assertIn('local variant', titles)
+        self.assertIn('remote variant', titles)
+
+        # no duplicate versions
+        from pykeepass.merge import _BinaryLookup, _version_signature
+        merged_lookup = _BinaryLookup(merged)
+        signatures = [
+            _version_signature(h._element, merged_lookup) for h in history
+        ]
+        self.assertEqual(len(signatures), len(set(signatures)))
+
+        # every distinct source version survives exactly once
+        expected = set()
+        for kp in (base, local, remote):
+            lookup = _BinaryLookup(kp)
+            entry = kp.find_entries(uuid=entry_uuid, first=True)
+            for h in entry.history:
+                expected.add(_version_signature(h._element, lookup))
+        self.assertEqual(set(signatures), expected)
+
+    def test_same_mtime_distinct_versions_both_survive(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+
+        local_entry = local.find_entries(uuid=entry_uuid, first=True)
+        local_entry.title = 'same time A'
+        local_entry.save_history()
+        remote_entry = remote.find_entries(uuid=entry_uuid, first=True)
+        remote_entry.title = 'same time B'
+        remote_entry.save_history()
+        shared_mtime = local_entry.history[-1].mtime
+        remote_entry.history[-1].mtime = shared_mtime
+        local_entry.history[-1].mtime = shared_mtime
+
+        merged, _ = merge_databases(base, local, remote)
+        history = merged.find_entries(uuid=entry_uuid, first=True).history
+        titles = {h.title for h in history if h.mtime == shared_mtime}
+        self.assertEqual(titles, {'same time A', 'same time B'})
+
+    def test_content_conflict_archives_remote_current(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        self._entry_by_uuid(local).url = 'http://local.example'
+        self._entry_by_uuid(remote).url = 'http://remote.example'
+
+        merged, conflicts = merge_databases(base, local, remote)
+        self.assertTrue(conflicts)
+        history = merged.find_entries(uuid=entry_uuid, first=True).history
+        self.assertIn(
+            'http://remote.example',
+            [h.url for h in history]
+        )
+
+    def test_history_attachments_remap_by_bytes(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        shared = b'history shared bytes'
+        local_id = local.add_binary(shared)
+        remote_id = remote.add_binary(shared)  # dislocated source ID
+        local_entry = local.find_entries(uuid=entry_uuid, first=True)
+        remote_entry = remote.find_entries(uuid=entry_uuid, first=True)
+        local_entry.add_attachment(local_id, 'h.txt')
+        local_entry.save_history()
+        remote_entry.add_attachment(remote_id, 'h.txt')
+        remote_entry.save_history()
+
+        merged, _ = merge_databases(base, local, remote)
+        history = merged.find_entries(uuid=entry_uuid, first=True).history
+        history_bytes = {
+            (a.filename, a.binary)
+            for h in history for a in h.attachments
+        }
+        self.assertIn(('h.txt', shared), history_bytes)
+        self.assertEqual(merged.binaries.count(shared), 1)
+
+        reopened = self._reopen(merged)
+        history = reopened.find_entries(uuid=entry_uuid, first=True).history
+        history_bytes = {
+            (a.filename, a.binary)
+            for h in history for a in h.attachments
+        }
+        self.assertIn(('h.txt', shared), history_bytes)
+        # history search reaches the remapped attachment
+        self.assertTrue(
+            reopened.find_attachments(history=True, filename='h.txt')
+        )
+
+    # ---------- requirement 8: full round trip on a fixture fork ----------
+
+    def test_full_merge_round_trip(self):
+        base, local, remote = self._three_forks()
+        entry_uuid = self._entry_by_uuid(base).uuid
+        group = base.find_groups(name='foobar_group2', first=True).uuid
+
+        self._entry_by_uuid(local).title = 'merged title'
+        self._entry_by_uuid(remote).notes = 'merged notes'
+        local.add_binary(b'local attachment')
+        local_entry = local.find_entries(uuid=entry_uuid, first=True)
+        local_entry.add_attachment(
+            local.binaries.index(b'local attachment'), 'local.bin'
+        )
+
+        merged, conflicts = merge_databases(base, local, remote)
+        reopened = self._reopen(merged)
+
+        entry = reopened.find_entries(uuid=entry_uuid, first=True)
+        self.assertEqual(entry.title, 'merged title')
+        self.assertEqual(entry.notes, 'merged notes')
+        self.assertEqual(
+            [a.binary for a in entry.attachments if a.filename == 'local.bin'],
+            [b'local attachment']
+        )
+        self.assertEqual(len(reopened.entries), len(base.entries))
+        self.assertEqual(
+            {g.uuid for g in reopened.groups},
+            {g.uuid for g in base.groups}
+        )
+
 
 class EntryFindTests4(KDBX4Tests, EntryFindTests3):
     pass

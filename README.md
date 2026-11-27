@@ -195,6 +195,30 @@ OTP codes
 799270
 ```
 
+Merging databases (KDBX4)
+
+Three-way merge combines a common `base` database with two diverged copies
+(`local` and `remote`). The inputs are never modified; a new database is
+returned together with a list of conflicts. Both sides changing the same field
+or attachment to different values is a conflict, and the local value is kept.
+Attachments are compared by their actual bytes, so identical binary IDs in
+different databases are not assumed to hold identical content. Entry history
+is unioned and deduplicated by modification time, string fields and attachment
+bytes.
+
+``` python
+>>> from pykeepass import merge_databases
+>>> base = PyKeePass('base.kdbx', password='password')
+>>> local = PyKeePass('local.kdbx', password='password')
+>>> remote = PyKeePass('remote.kdbx', password='password')
+>>> merged, conflicts = merge_databases(base, local, remote)
+# equivalent instance method:
+>>> merged, conflicts = local.merge(base, remote)
+>>> for conflict in conflicts:
+...     print(conflict.entry_uuid, conflict.kind, conflict.name)
+>>> merged.save('merged.kdbx')
+```
+
 
 # Tests and Debugging
 
