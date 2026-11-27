@@ -1,5 +1,6 @@
 Unreleased
 ----------
+- added optional bounded field-reference resolution with distinct-field and UTF-8 byte budgets, protection propagation, exact expanded ``title``/``username`` searches, and cycle/ambiguity/missing errors
 - added three-way KDBX4 database merging via `merge_databases` / `PyKeePass.merge`, returning a new database and a list of `MergeConflict` reports without modifying the inputs
 - merge compares attachment binaries by actual bytes (not binary ID), remaps current and history attachment references into a fresh binary pool, and unions/deduplicates entry history
 - fixed `Entry.attachments` and attachment searches so attachments inside entry history are reachable

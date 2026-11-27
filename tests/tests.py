@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import sys
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,17 @@ from pathlib import Path
 
 from pykeepass import PyKeePass, icons
 from pykeepass.entry import Entry
-from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError, MergeError
+from pykeepass.exceptions import (
+    AmbiguousReferenceError,
+    BinaryError,
+    CredentialsError,
+    HeaderChecksumError,
+    MergeError,
+    ReferenceByteLimitError,
+    ReferenceCycleError,
+    ReferenceFieldLimitError,
+    ReferenceNotFoundError,
+)
 from pykeepass.group import Group
 from pykeepass.merge import MergeConflict, merge_databases
 
@@ -555,6 +566,417 @@ class EntryTests3(KDBX3Tests):
         self.assertEqual(broken_entry.deref('username'), None)
         self.assertEqual(broken_entry.deref('password'), None)
         self.kp.delete_entry(broken_entry)
+
+    def _add_ref_test_entry(self, suffix, **kwargs):
+        tag = uuid.uuid4().hex
+        kwargs.setdefault('username', 'user-' + tag)
+        kwargs.setdefault('password', 'pass-' + tag)
+        title = kwargs.pop(
+            'title', 'ref-test-{}-{}'.format(suffix, tag)
+        )
+        return self.kp.add_entry(
+            self.kp.root_group,
+            title=title,
+            **kwargs
+        )
+
+    def test_bounded_references_match_existing_fixture(self):
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        clone2 = self.kp.find_entries(
+            title='foobar_entry - Clone of clone', first=True
+        )
+        prefixed = self.kp.find_entries(
+            title='foobar_entry - Clone with prefix and suffix', first=True
+        )
+
+        # Default mode remains a plain string and keeps the old contract.
+        self.assertIsInstance(clone2.deref('username'), str)
+        self.assertEqual(clone2.deref('username'), original.username)
+
+        raw_username = clone2.username
+        resolved = clone2.deref(
+            'username', bounded=True, max_fields=100, max_bytes=100_000
+        )
+        self.assertEqual(resolved.value, original.username)
+        self.assertFalse(resolved.protected)
+        value, protected = resolved
+        self.assertEqual(value, original.username)
+        self.assertFalse(protected)
+        self.assertEqual(clone2.username, raw_username)
+
+        resolved_password = clone2.deref(
+            'password', max_fields=100, max_bytes=100_000
+        )
+        self.assertEqual(resolved_password.value, original.password)
+        self.assertTrue(resolved_password.protected)
+        self.assertTrue(original._is_property_protected('Password'))
+
+        self.assertEqual(
+            prefixed.deref(
+                'username', max_fields=100, max_bytes=100_000
+            ).value,
+            'domain\\{}2'.format(original.username)
+        )
+        prefixed_password = prefixed.deref(
+            'password', max_fields=100, max_bytes=100_000
+        )
+        self.assertEqual(
+            prefixed_password.value,
+            'A{}BC'.format(original.password)
+        )
+        self.assertTrue(prefixed_password.protected)
+
+        kp_result = self.kp.deref(
+            clone2.username, max_fields=100, max_bytes=100_000
+        )
+        self.assertEqual(kp_result.value, original.username)
+        self.assertFalse(kp_result.protected)
+
+    def test_bounded_reference_uuid_missing_and_ambiguous(self):
+        target = self._add_ref_test_entry('uuid-target', notes='notes')
+        source = self._add_ref_test_entry(
+            'uuid-source',
+            notes='ID={REF:I@I:' + target.uuid.hex.upper() + '}'
+        )
+        result = source.deref('notes', max_fields=10, max_bytes=1_000)
+        self.assertEqual(result.value, 'ID=' + target.uuid.hex)
+        expanded_uuid = result.value.split('ID=', 1)[1]
+        self.assertEqual(len(expanded_uuid), 32)
+        self.assertEqual(expanded_uuid, expanded_uuid.lower())
+
+        missing = self._add_ref_test_entry(
+            'missing',
+            notes='MISSING_SECRET_LITERAL {REF:T@I:' + '0' * 32 + '}'
+        )
+        with self.assertRaises(ReferenceNotFoundError) as ctx:
+            missing.deref('notes', max_fields=10, max_bytes=1_000)
+        self.assertEqual(ctx.exception.entry_uuid, missing.uuid)
+        self.assertEqual(ctx.exception.field, 'notes')
+        message = str(ctx.exception)
+        self.assertIn(str(missing.uuid), message)
+        self.assertIn('notes', message)
+        self.assertIn('notes (N)', message)
+        self.assertNotIn('MISSING_SECRET_LITERAL', message)
+        self.assertIn('{REF', missing.notes)
+
+        duplicate_title = 'ambiguous-' + uuid.uuid4().hex
+        self.kp.add_entry(
+            self.kp.root_group, duplicate_title, 'duplicate-user', 'pw',
+            force_creation=True
+        )
+        self.kp.add_entry(
+            self.kp.root_group, duplicate_title, 'duplicate-user', 'pw',
+            force_creation=True
+        )
+        ambiguous = self._add_ref_test_entry(
+            'ambiguous-source',
+            notes='{REF:T@T:' + duplicate_title + '}'
+        )
+        with self.assertRaises(AmbiguousReferenceError) as ctx:
+            ambiguous.deref('notes', max_fields=20, max_bytes=1_000)
+        self.assertEqual(ctx.exception.entry_uuid, ambiguous.uuid)
+        self.assertEqual(ctx.exception.field, 'notes')
+        self.assertGreaterEqual(len(ctx.exception.matching_uuids), 2)
+        self.assertIn('ambiguous', str(ctx.exception).lower())
+
+    def test_bounded_reference_cycle_and_diamond(self):
+        first = self._add_ref_test_entry('cycle-first', notes='first')
+        second = self._add_ref_test_entry('cycle-second', notes='second')
+        first.notes = 'CYCLE_SECRET_LITERAL ' + second.ref('notes')
+        second.notes = first.ref('notes')
+        raw_first_notes = first.notes
+
+        with self.assertRaises(ReferenceCycleError) as ctx:
+            first.deref('notes', max_fields=10, max_bytes=1_000)
+        self.assertEqual(ctx.exception.entry_uuid, first.uuid)
+        self.assertEqual(ctx.exception.field, 'notes')
+        message = str(ctx.exception)
+        self.assertIn(str(first.uuid), message)
+        self.assertIn('notes', message)
+        self.assertNotIn('CYCLE_SECRET_LITERAL', message)
+        self.assertNotIn('CYCLE_SECRET_LITERAL', repr(ctx.exception))
+        self.assertEqual(first.notes, raw_first_notes)
+
+        shared = self._add_ref_test_entry('diamond-shared', notes='D')
+        left = self._add_ref_test_entry(
+            'diamond-left', notes='B' + shared.ref('notes')
+        )
+        right = self._add_ref_test_entry(
+            'diamond-right', notes='C' + shared.ref('notes')
+        )
+        root = self._add_ref_test_entry(
+            'diamond-root',
+            notes='A' + left.ref('notes') + right.ref('notes')
+        )
+
+        resolver = self.kp.reference_resolver(max_fields=10, max_bytes=1_000)
+        result = resolver.resolve_entry_field(root, 'notes')
+        self.assertEqual(result.value, 'ABDCD')
+        # root, left, right and shared are four distinct fields; the shared
+        # target is not read twice despite appearing on both paths.
+        self.assertEqual(resolver.field_count, 4)
+
+    def test_bounded_reference_thousand_layer_chain(self):
+        count = 1000
+        tag = uuid.uuid4().hex
+        group = self.kp.add_group(self.kp.root_group, 'chain-' + tag)
+        entries = []
+        for index in range(count):
+            entries.append(self.kp.add_entry(
+                group,
+                'chain-{}-{}'.format(tag, index),
+                'chain-user',
+                'chain-password',
+                notes='placeholder'
+            ))
+
+        for index in range(count - 1):
+            entries[index].notes = 'c{}:'.format(index) + entries[index + 1].ref('notes')
+        entries[-1].notes = 'end'
+
+        old_recursion_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(250)
+        try:
+            result = entries[0].deref(
+                'notes', max_fields=count, max_bytes=100_000
+            )
+        finally:
+            sys.setrecursionlimit(old_recursion_limit)
+
+        expected = ''.join('c{}:'.format(i) for i in range(count - 1)) + 'end'
+        self.assertEqual(result.value, expected)
+        self.assertFalse(result.protected)
+
+    def test_bounded_reference_field_budget(self):
+        target = self._add_ref_test_entry('field-budget-target')
+        source = self._add_ref_test_entry(
+            'field-budget-source', notes=target.ref('notes')
+        )
+
+        with self.assertRaises(ReferenceFieldLimitError) as ctx:
+            source.deref('notes', max_fields=1, max_bytes=1_000)
+        self.assertEqual(ctx.exception.limit, 1)
+        self.assertEqual(ctx.exception.field, 'notes')
+        self.assertIn('max_fields=1', str(ctx.exception))
+
+        for bad_limit in (0, -1, True, 1.5, '10'):
+            with self.assertRaises(ValueError):
+                source.deref(
+                    'notes', max_fields=bad_limit, max_bytes=1_000
+                )
+            with self.assertRaises(ValueError):
+                source.deref(
+                    'notes', max_fields=10, max_bytes=bad_limit
+                )
+
+    def test_bounded_reference_byte_budget_repetition_and_bomb(self):
+        target = self._add_ref_test_entry('byte-target', notes='ab')
+        root = self._add_ref_test_entry(
+            'byte-root', notes=target.ref('notes') * 3
+        )
+        self.assertEqual(
+            root.deref('notes', max_fields=10, max_bytes=6).value,
+            'ababab'
+        )
+        with self.assertRaises(ReferenceByteLimitError) as ctx:
+            root.deref('notes', max_fields=10, max_bytes=5)
+        self.assertEqual(ctx.exception.limit, 5)
+        self.assertIn('max_bytes=5', str(ctx.exception))
+
+        unicode_target = self._add_ref_test_entry(
+            'unicode-target', notes='é'
+        )
+        unicode_root = self._add_ref_test_entry(
+            'unicode-root', notes=unicode_target.ref('notes')
+        )
+        self.assertEqual(
+            unicode_root.deref('notes', max_fields=10, max_bytes=2).value,
+            'é'
+        )
+        with self.assertRaises(ReferenceByteLimitError):
+            unicode_root.deref('notes', max_fields=10, max_bytes=1)
+
+        leaf = self._add_ref_test_entry('bomb-0', notes='A')
+        previous = leaf
+        for level in range(1, 21):
+            previous = self._add_ref_test_entry(
+                'bomb-{}'.format(level), notes=previous.ref('notes') * 2
+            )
+
+        # Length arithmetic rejects 2**20 output bytes before rendering.
+        with self.assertRaises(ReferenceByteLimitError):
+            previous.deref('notes', max_fields=100, max_bytes=1_024)
+
+    def test_bounded_find_entries_exact_expanded_fields(self):
+        tag = uuid.uuid4().hex
+        search_group = self.kp.add_group(
+            self.kp.root_group, 'deref-search-' + tag
+        )
+        target = self.kp.add_entry(
+            self.kp.root_group,
+            'expanded-title-' + tag,
+            'expanded-user-' + tag,
+            'expanded-password'
+        )
+        reference_entry = self.kp.add_entry(
+            search_group,
+            target.ref('title'),
+            'prefix-' + target.ref('username') + '-suffix',
+            'reference-password'
+        )
+        # A raw non-match precedes the expanded match in document order.
+        self.kp.add_entry(search_group, 'raw-plain-title', 'plain-user', 'pw')
+        reference_entry.reindex(0)
+
+        direct_title = reference_entry.deref(
+            'title', max_fields=20, max_bytes=10_000
+        )
+        direct_username = reference_entry.deref(
+            'username', max_fields=20, max_bytes=10_000
+        )
+
+        found = self.kp.find_entries(
+            group=search_group,
+            title=direct_title.value,
+            deref=True,
+            first=True,
+            max_fields=50,
+            max_bytes=100_000
+        )
+        self.assertEqual(found, reference_entry)
+
+        found_username = self.kp.find_entries(
+            group=search_group,
+            username=direct_username.value,
+            deref=True,
+            first=True,
+            max_fields=50,
+            max_bytes=100_000
+        )
+        self.assertEqual(found_username, reference_entry)
+
+        # The same per-query context enforces one shared byte budget.
+        budget_group = self.kp.add_group(
+            self.kp.root_group, 'deref-budget-' + tag
+        )
+        first_entry = self.kp.add_entry(budget_group, 'aa', 'budget-user-1', 'p')
+        second_entry = self.kp.add_entry(budget_group, 'bbb', 'budget-user-2', 'p')
+
+        self.assertEqual(
+            self.kp.find_entries(
+                group=budget_group, title='bbb', deref=True, first=True,
+                max_fields=10, max_bytes=5
+            ),
+            second_entry
+        )
+        with self.assertRaises(ReferenceByteLimitError):
+            self.kp.find_entries(
+                group=budget_group, title='bbb', deref=True, first=True,
+                max_fields=10, max_bytes=4
+            )
+        with self.assertRaises(ReferenceFieldLimitError):
+            self.kp.find_entries(
+                group=budget_group, title='bbb', deref=True, first=True,
+                max_fields=1, max_bytes=100
+            )
+
+        # A matching first candidate does not evaluate later candidates.
+        self.assertEqual(
+            self.kp.find_entries(
+                group=budget_group, title='aa', deref=True, first=True,
+                max_fields=10, max_bytes=2
+            ),
+            first_entry
+        )
+
+    def test_bounded_reference_protection_propagation(self):
+        root_protected = self._add_ref_test_entry(
+            'root-protected', password='ROOT_PROTECTED_SECRET'
+        )
+        result = root_protected.deref(
+            'password', max_fields=10, max_bytes=1_000
+        )
+        self.assertTrue(result.protected)
+        self.assertEqual(result.value, 'ROOT_PROTECTED_SECRET')
+
+        secret = self._add_ref_test_entry(
+            'protected-target', password='EXPANDED_PROTECTED_SECRET'
+        )
+        middle = self._add_ref_test_entry(
+            'protected-middle', notes='middle-' + secret.ref('password')
+        )
+        top = self._add_ref_test_entry(
+            'protected-top', notes='top-' + middle.ref('notes')
+        )
+        result = top.deref('notes', max_fields=10, max_bytes=1_000)
+        self.assertEqual(
+            result.value,
+            'top-middle-EXPANDED_PROTECTED_SECRET'
+        )
+        self.assertTrue(result.protected)
+
+        locator_target = self._add_ref_test_entry(
+            'protected-locator-target',
+            title='public-locator-title',
+            password='LOCATOR_ONLY_SECRET'
+        )
+        locator_source = self._add_ref_test_entry(
+            'protected-locator-source',
+            notes='{REF:T@P:LOCATOR_ONLY_SECRET}'
+        )
+        result = locator_source.deref(
+            'notes', max_fields=20, max_bytes=1_000
+        )
+        self.assertEqual(result.value, locator_target.title)
+        self.assertFalse(result.protected)
+
+    def test_bounded_reference_save_and_reopen_keeps_raw_fields(self):
+        tag = uuid.uuid4().hex
+        target = self.kp_tmp.add_entry(
+            self.kp_tmp.root_group,
+            'persist-target-' + tag,
+            'persist-user-' + tag,
+            'PERSIST_PASSWORD'
+        )
+        target.notes = 'persistent note'
+        reference = self.kp_tmp.add_entry(
+            self.kp_tmp.root_group,
+            'persist-reference-' + tag,
+            'persist-ref-user',
+            target.ref('password')
+        )
+        reference.notes = target.ref('notes')
+        raw_password = reference.password
+        raw_notes = reference.notes
+
+        resolved = reference.deref(
+            'password', max_fields=10, max_bytes=1_000
+        )
+        self.assertEqual(resolved.value, 'PERSIST_PASSWORD')
+        self.assertTrue(resolved.protected)
+        self.assertEqual(reference.password, raw_password)
+        self.assertEqual(reference.notes, raw_notes)
+
+        self.kp_tmp.save()
+        reopened = PyKeePass(
+            self.database_tmp,
+            password=self.password,
+            keyfile=self.keyfile_tmp
+        )
+        reloaded = reopened.find_entries(
+            title='persist-reference-' + tag, first=True
+        )
+        self.assertIn('{REF:P@I:', reloaded.password)
+        self.assertIn('{REF:N@I:', reloaded.notes)
+        self.assertTrue(reloaded._is_property_protected('Password'))
+        self.assertEqual(
+            reloaded.deref('password', max_fields=10, max_bytes=1_000),
+            ('PERSIST_PASSWORD', True)
+        )
+        self.assertEqual(
+            reloaded.deref('notes', max_fields=10, max_bytes=1_000).value,
+            'persistent note'
+        )
 
     def test_set_and_get_fields(self):
         time = datetime.now(timezone.utc).replace(microsecond=0)

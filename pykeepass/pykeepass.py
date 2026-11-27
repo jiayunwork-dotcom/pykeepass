@@ -28,6 +28,11 @@ from .exceptions import (
 from .group import Group
 from .kdbx_parsing import KDBX, kdf_uuids
 from .kdbx_parsing.common import rotate_seeds
+from .references import (
+    ReferenceLimits,
+    ReferenceResolver,
+    coerce_limits,
+)
 from .xpath import attachment_xp, entry_xp, group_xp, path_xp
 
 logger = logging.getLogger(__name__)
@@ -613,7 +618,8 @@ class PyKeePass:
         find_entries_by_uuid,
     )
 
-    def find_entries(self, recursive=True, path=None, group=None, **kwargs):
+    def find_entries(self, recursive=True, path=None, group=None, deref=None,
+                     max_fields=None, max_bytes=None, **kwargs):
         """Returns entries which match all provided parameters
         Args:
             path (`list` of (`str` or `None`), optional): full path to an entry
@@ -668,10 +674,86 @@ class PyKeePass:
         ```
         """
 
+        bounded_alias = kwargs.pop('bounded', None)
+        bounded_alias = kwargs.pop('bounded_refs', bounded_alias)
+        bounded_alias = kwargs.pop('expand', bounded_alias)
+        bounded_alias = kwargs.pop('expand_refs', bounded_alias)
+        bounded_alias = kwargs.pop('expand_references', bounded_alias)
+        bounded_alias = kwargs.pop('dereference', bounded_alias)
+        bounded_alias = kwargs.pop('resolve_refs', bounded_alias)
+        limits = kwargs.pop('limits', None)
+        reference_options = kwargs.pop('reference_options', None)
+        if reference_options is not None and limits is None:
+            limits = reference_options
+
+        bounded_enabled = deref if deref is not None else bounded_alias
+        if bounded_enabled is None:
+            bounded_enabled = (
+                limits is not None
+                or max_fields is not None
+                or max_bytes is not None
+            )
+
+        # Bounded post-filtering currently defines exact title/username
+        # matching.  Path and regex queries retain their historical XPath
+        # behaviour unless those filters are absent.
+        if bounded_enabled and path is None and not kwargs.get('regex', False):
+            max_fields, max_bytes = coerce_limits(
+                max_fields, max_bytes, limits
+            )
+            return self._find_entries_dereferenced(
+                recursive=recursive,
+                group=group,
+                max_fields=max_fields,
+                max_bytes=max_bytes,
+                **kwargs
+            )
+
         prefix = '//Entry' if recursive else '/Entry'
         res = self._find(prefix, entry_xp, path=path, tree=group, **kwargs)
 
         return res
+
+    def _find_entries_dereferenced(self, recursive=True, group=None,
+                                   max_fields=None, max_bytes=None,
+                                   limits=None, **kwargs):
+        """Exact title/username filtering against bounded expanded values."""
+        first = kwargs.get('first', False)
+
+        # None is the historical no-filter sentinel.
+        title = kwargs.pop('title', None)
+        username = kwargs.pop('username', None)
+
+        # Do not let XPath apply first before reference filtering.
+        raw_kwargs = dict(kwargs)
+        raw_kwargs['first'] = False
+        candidates = self._find(
+            '//Entry' if recursive else '/Entry',
+            entry_xp,
+            path=None,
+            tree=group,
+            **raw_kwargs
+        )
+
+        resolver = self.reference_resolver(max_fields, max_bytes, limits)
+        matches = []
+
+        for entry in candidates:
+            if title is not None:
+                resolved_title = resolver.resolve_entry_field(entry, 'title')
+                if resolved_title.value != title:
+                    continue
+
+            if username is not None:
+                resolved_username = resolver.resolve_entry_field(entry, 'username')
+                if resolved_username.value != username:
+                    continue
+
+            matches.append(entry)
+            if first:
+                return entry
+
+        return None if first else matches
 
 
     def add_entry(self, destination_group, title, username,
@@ -923,18 +1005,131 @@ class PyKeePass:
 
     # ---------- Misc ----------
 
-    def deref(self, value):
+    def reference_resolver(self, max_fields=None, max_bytes=None, limits=None):
+        """Create a fresh bounded-reference context for one operation."""
+        max_fields, max_bytes = coerce_limits(max_fields, max_bytes, limits)
+        return ReferenceResolver(self, max_fields, max_bytes)
 
-        """Dereference [field reference][fieldref] of Entry
+    def reference_context(self, max_fields=None, max_bytes=None, limits=None):
+        """Alias for :meth:`reference_resolver`."""
+        return self.reference_resolver(max_fields, max_bytes, limits)
 
-        Args:
-            value (`str`): KeePass reference string to another field
+    def bounded_deref(self, value=None, *args, **kwargs):
+        """Convenience wrapper calling :meth:`deref` in bounded mode."""
+        kwargs['bounded'] = True
+        return self.deref(value, *args, **kwargs)
 
-        Returns:
-            `str`, `uuid.UUID` or `None` if no match found
+    def resolve_references(self, value=None, *args, **kwargs):
+        """Alias for :meth:`bounded_deref`."""
+        return self.bounded_deref(value, *args, **kwargs)
+
+    def dereference(self, value=None, *args, **kwargs):
+        """Alias for :meth:`bounded_deref`."""
+        return self.bounded_deref(value, *args, **kwargs)
+
+    safe_deref = bounded_deref
+
+    def resolve_field(self, entry, attribute, max_fields=None, max_bytes=None,
+                      limits=None):
+        """Resolve one `Entry` field using a new bounded context."""
+        return self.reference_resolver(
+            max_fields, max_bytes, limits
+        ).resolve_entry_field(entry, attribute)
+
+    def deref(self, value=None, *args, max_fields=None, max_bytes=None,
+              bounded=None, limits=None, source_entry=None,
+              source_attribute=None, protected=False, **options):
+        """Dereference KeePass `[field references][fieldref]`.
+
+        The default mode preserves the historical return type and behaviour.
+        Pass ``bounded=True`` or positive ``max_fields``/``max_bytes`` to use
+        the safe per-operation resolver.  Bounded mode returns a
+        :class:`~pykeepass.references.ResolvedField` ``(value, protected)``
+        tuple-like object.
+
+        The flexible form ``kp.deref(entry, 'password', max_fields=...,
+        max_bytes=...)`` derives the root raw value and protection flag from
+        the entry.
 
         [fieldref]: https://keepass.info/help/base/fieldrefs.html
         """
+        if isinstance(value, Entry) and source_entry is None:
+            source_entry = value
+            value = None
+            if args and isinstance(args[0], str):
+                source_attribute = args[0]
+                args = args[1:]
+
+        if args:
+            if max_fields is None:
+                max_fields = args[0]
+            elif max_bytes is None:
+                max_bytes = args[0]
+            else:
+                raise TypeError('Too many positional arguments to deref()')
+            args = args[1:]
+        if args:
+            if max_bytes is None:
+                max_bytes = args[0]
+            else:
+                raise TypeError('Too many positional arguments to deref()')
+            args = args[1:]
+        if args:
+            raise TypeError('Too many positional arguments to deref()')
+
+        if isinstance(max_fields, ReferenceLimits) and max_bytes is None:
+            limits = max_fields
+            max_fields = None
+
+        bounded_aliases = (
+            options.pop('safe', None),
+            options.pop('expand', None),
+            options.pop('expand_refs', None),
+            options.pop('expand_references', None),
+            options.pop('bounded_references', None),
+            options.pop('dereference', None),
+            options.pop('resolve_refs', None),
+        )
+        if options:
+            unexpected = next(iter(options))
+            raise TypeError(
+                'deref() got an unexpected keyword argument {!r}'.format(unexpected)
+            )
+
+        enabled = bounded if bounded is not None else (
+            limits is not None
+            or max_fields is not None
+            or max_bytes is not None
+            or any(bounded_aliases)
+        )
+
+        if not enabled:
+            if source_entry is not None:
+                if source_attribute is None:
+                    raise TypeError(
+                        'An entry attribute is required when passing an Entry to deref()'
+                    )
+                return self._deref_unbounded(getattr(source_entry, source_attribute))
+            return self._deref_unbounded(value)
+
+        max_fields, max_bytes = coerce_limits(max_fields, max_bytes, limits)
+        resolver = self.reference_resolver(max_fields, max_bytes)
+
+        if source_entry is not None:
+            if source_attribute is None:
+                raise TypeError(
+                    'An entry attribute is required when passing an Entry to deref()'
+                )
+            return resolver.resolve_entry_field(source_entry, source_attribute)
+
+        return resolver.resolve_value(value, protected=protected)
+
+    def deref_bounded(self, value=None, *args, **kwargs):
+        """Convenience wrapper calling :meth:`deref` in bounded mode."""
+        kwargs['bounded'] = True
+        return self.deref(value, *args, **kwargs)
+
+    def _deref_unbounded(self, value):
         if not value:
             return value
         references = set(re.findall(r'({REF:([TUPANI])@([TUPANI]):([^}]+)})', value))
@@ -957,7 +1152,7 @@ class PyKeePass:
             if ref_entry is None:
                 return None
             value = value.replace(ref, getattr(ref_entry, wanted_field))
-        return self.deref(value)
+        return self._deref_unbounded(value)
 
 
     # ---------- Credential Changing and Expiry ----------

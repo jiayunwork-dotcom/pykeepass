@@ -7,6 +7,7 @@ from lxml.objectify import ObjectifiedElement
 
 from . import attachment
 from .baseelement import BaseElement
+from .references import ReferenceLimits, coerce_limits
 
 logger = logging.getLogger(__name__)
 reserved_keys = [
@@ -183,9 +184,82 @@ class Entry(BaseElement):
         """remove an attachment from entry.  Does not remove binary data"""
         attachment.delete()
 
-    def deref(self, attribute):
-        """See `PyKeePass.deref`"""
-        return self._kp.deref(getattr(self, attribute))
+    def deref(self, attribute, max_fields=None, max_bytes=None, *,
+              bounded=None, limits=None, **options):
+        """Resolve field references in one of this entry's fields.
+
+        Without a bounded-mode argument this keeps the historical behaviour
+        and returns a plain value.  Pass ``bounded=True`` or positive
+        ``max_fields``/``max_bytes`` to create a fresh per-operation context.
+        Bounded mode returns a :class:`~pykeepass.references.ResolvedField`
+        ``(value, protected)`` tuple-like object and never writes the expanded
+        value back to this entry.
+
+        Args:
+            attribute (`str`): title, username, password, url, notes or uuid
+            max_fields (`int`, optional): maximum distinct entry fields to read
+            max_bytes (`int`, optional): maximum cumulative UTF-8 output bytes
+            bounded (`bool`, optional): explicitly enable/disable bounded mode
+            limits (`ReferenceLimits`, optional): limits object
+
+        See `PyKeePass.deref` for the generic value API.
+        """
+        # Convenience for entry.deref('password', ReferenceLimits(...)).
+        if isinstance(max_fields, ReferenceLimits) and max_bytes is None:
+            limits = max_fields
+            max_fields = None
+
+        bounded_aliases = (
+            options.pop('safe', None),
+            options.pop('expand', None),
+            options.pop('expand_refs', None),
+            options.pop('expand_references', None),
+            options.pop('bounded_references', None),
+            options.pop('dereference', None),
+            options.pop('resolve_refs', None),
+        )
+        if options:
+            unexpected = next(iter(options))
+            raise TypeError(
+                'deref() got an unexpected keyword argument {!r}'.format(unexpected)
+            )
+
+        enabled = bounded if bounded is not None else (
+            limits is not None
+            or max_fields is not None
+            or max_bytes is not None
+            or any(bounded_aliases)
+        )
+        if not enabled:
+            return self._kp.deref(getattr(self, attribute))
+
+        max_fields, max_bytes = coerce_limits(max_fields, max_bytes, limits)
+        resolver = self._kp.reference_resolver(max_fields, max_bytes)
+        return resolver.resolve_entry_field(self, attribute)
+
+    def resolve_field(self, attribute, max_fields=None, max_bytes=None, **kwargs):
+        """Bounded alias for :meth:`deref`."""
+        return self.deref(
+            attribute,
+            max_fields=max_fields,
+            max_bytes=max_bytes,
+            bounded=True,
+            **kwargs
+        )
+
+    def deref_bounded(self, attribute, max_fields=None, max_bytes=None, **kwargs):
+        """Bounded alias for :meth:`deref`."""
+        return self.resolve_field(attribute, max_fields, max_bytes, **kwargs)
+
+    def resolve_references(self, attribute, max_fields=None, max_bytes=None, **kwargs):
+        """Bounded alias for :meth:`resolve_field`."""
+        return self.resolve_field(attribute, max_fields, max_bytes, **kwargs)
+
+    def dereference(self, attribute, max_fields=None, max_bytes=None, **kwargs):
+        """Bounded alias for :meth:`resolve_field`."""
+        return self.resolve_field(attribute, max_fields, max_bytes, **kwargs)
+
+    safe_deref = deref_bounded
 
     @property
     def title(self):

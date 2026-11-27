@@ -48,7 +48,7 @@ def find_groups_by_notes(self, notes, regex=False, flags=None,
     )
 
 def find_entries_by_title(self, title, regex=False, flags=None,
-                            group=None, history=False, first=False):
+                            group=None, history=False, first=False, **kwargs):
     """@private"""
     return self.find_entries(
         title=title,
@@ -56,11 +56,12 @@ def find_entries_by_title(self, title, regex=False, flags=None,
         flags=flags,
         group=group,
         history=history,
-        first=first
+        first=first,
+        **kwargs
     )
 
 def find_entries_by_username(self, username, regex=False, flags=None,
-                                group=None, history=False, first=False):
+                                group=None, history=False, first=False, **kwargs):
     """@private"""
     return self.find_entries(
         username=username,
@@ -68,7 +69,8 @@ def find_entries_by_username(self, username, regex=False, flags=None,
         flags=flags,
         group=group,
         history=history,
-        first=first
+        first=first,
+        **kwargs
     )
 
 def find_entries_by_password(self, password, regex=False, flags=None,
